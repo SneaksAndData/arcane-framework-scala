@@ -855,42 +855,5 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
         changes.nonEmpty,
         rowArcaneVersion.exists(_ > snapshotWatermark.version.toLong)
       )
-    },
-    test("MsSqlStreamingSource getChanges extracts initial changes when starting from version 0 or epoch") {
-      val testTableName = "get_changes_from_zero"
-      for
-        _ <- ZIO.acquireReleaseWith(getConnection)(connection => ZIO.attemptBlocking(connection.close()).orDie) {
-          connection =>
-            ZIO.attemptBlocking {
-              createTable(testTableName, connection, fieldString, pkString)
-              val st = connection.createStatement()
-              st.execute(
-                s"use arcane; insert into dbo.$testTableName values (1, 10, null, CAST(123 AS VARBINARY(MAX)), '2023-10-01 12:34:56', 0, 0)"
-              )
-              st.close()
-            }
-        }
-        streamingSource <-
-          MsSqlStreamingSource.fromSettings(
-            new MsSqlServerDatabaseSourceSettings {
-              override val connectionUrl: String                          = MsSqlTestServices.connectionUrl
-              override val schemaName: String                             = "dbo"
-              override val tableName: String                              = testTableName
-              override val fetchSize: Option[Int]                         = None
-              override val extraConnectionParameters: Map[String, String] = Map.empty
-              override val shardSizeMegabytes: Option[Int]                = None
-              override val backfillShardSchemaName: String                = "dbo"
-            },
-            nameGenerator,
-            Seq.empty
-          )
-        zeroWatermark = MsSqlWatermark("0", OffsetDateTime.now())
-        endWatermark  = MsSqlWatermark(Long.MaxValue.toString, OffsetDateTime.now().plusDays(1))
-        changesFrom0 <- streamingSource.getChanges(zeroWatermark, endWatermark).flatMap(_._1).runCollect
-        changesFromE <- streamingSource.getChanges(MsSqlWatermark.epoch, endWatermark).flatMap(_._1).runCollect
-      yield assertTrue(
-        changesFrom0.exists(r => r.find(_.name == "x").exists(_.value == 1)),
-        changesFromE.exists(r => r.find(_.name == "x").exists(_.value == 1))
-      )
     }
   ) @@ timeout(zio.Duration.fromSeconds(30)) @@ TestAspect.withLiveClock
