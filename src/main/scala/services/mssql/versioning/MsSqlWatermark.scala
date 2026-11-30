@@ -18,8 +18,6 @@ case class MsSqlWatermark(version: MsSqlVersionType, timestamp: OffsetDateTime)
 
   override def toJson: String = upickle.write(this)
 
-  def -(value: Int): Long = version.toLong - value
-
 object MsSqlWatermark:
   def fromChangeTrackingVersion(version: Long, commitTime: OffsetDateTime): MsSqlWatermark = new MsSqlWatermark(
     version = version.toString,
@@ -34,6 +32,6 @@ object MsSqlWatermark:
     * @return
     */
   def epoch: MsSqlWatermark = new MsSqlWatermark(
-    version = "1",
+    version = "0",
     timestamp = OffsetDateTime.ofInstant(Instant.now(), ZoneOffset.UTC)
   )
