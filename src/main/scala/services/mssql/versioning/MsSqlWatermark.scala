@@ -34,6 +34,6 @@ object MsSqlWatermark:
     * @return
     */
   def epoch: MsSqlWatermark = new MsSqlWatermark(
-    version = "1",
+    version = "0",
     timestamp = OffsetDateTime.ofInstant(Instant.now(), ZoneOffset.UTC)
   )
