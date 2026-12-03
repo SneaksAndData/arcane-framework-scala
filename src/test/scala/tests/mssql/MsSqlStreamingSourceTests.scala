@@ -1,6 +1,7 @@
 package com.sneaksanddata.arcane.framework
 package tests.mssql
 
+import models.batches.SqlServerChangeTrackingMergeBatch
 import models.schemas.*
 import models.schemas.ArcaneType.*
 import models.settings.*
@@ -12,6 +13,10 @@ import models.settings.sources.modification.{
   IncludeFieldSelector,
   IncludeFieldSelectorImpl
 }
+import services.iceberg.given_Conversion_ArcaneSchema_Schema
+import services.iceberg.{IcebergCatalogFactory, IcebergS3CatalogWriter, IcebergStagingEntityManager}
+import services.merging.JdbcMergeServiceClient
+import services.metrics.DeclaredMetrics
 import services.mssql.QueryProvider
 import services.mssql.QueryProvider.getBackfillQuery
 import services.mssql.base.MsSqlStreamingSource
@@ -20,7 +25,15 @@ import services.mssql.versioning.MsSqlWatermark
 import services.naming.DefaultNameGenerator
 import tests.mssql.util.MsSqlTestServices
 import tests.mssql.util.MsSqlTestServices.*
-import tests.shared.TestSinkSettings
+import tests.shared.{
+  IcebergCatalogInfo,
+  IcebergUtil,
+  TestDynamicSinkSettings,
+  TestJdbcMergeServiceClientSettings,
+  TestSinkSettings,
+  TestStagingSettings,
+  TestTrinoConnection
+}
 import utils.HashUtils
 
 import org.scalatest.*
@@ -33,6 +46,7 @@ import zio.{Scope, Task, ZIO}
 
 import java.sql.Connection
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import java.time.*
 import scala.List
 import scala.language.postfixOps
@@ -176,9 +190,7 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
             nameGenerator,
             Seq.empty
           )
-        expected <- ZIO.succeed("""declare @currentVersion bigint = CHANGE_TRACKING_CURRENT_VERSION()
-            |
-            |SELECT
+        expected <- ZIO.succeed("""SELECT
             |tq.[x],
             |CAST(0 as BIGINT) as SYS_CHANGE_VERSION,
             |'I' as SYS_CHANGE_OPERATION,
@@ -188,7 +200,7 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
             |tq.[b],
             |tq.[c/d],
             |tq.[e],
-            |@currentVersion AS 'ChangeTrackingVersion'
+            |CAST(0 as bigint) AS 'ChangeTrackingVersion'
             |FROM [arcane].[dbo].[backfill_query] tq""".stripMargin)
         summaries <- streamingSource.getFilteredSummaries
         query     <- QueryProvider.getBackfillQuery("arcane", "dbo", "backfill_query", summaries)
@@ -219,15 +231,13 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
               )
             )
           )
-        expected <- ZIO.succeed("""declare @currentVersion bigint = CHANGE_TRACKING_CURRENT_VERSION()
-              |
-              |SELECT
+        expected <- ZIO.succeed("""SELECT
               |tq.[x],
               |CAST(0 as BIGINT) as SYS_CHANGE_VERSION,
               |'I' as SYS_CHANGE_OPERATION,
               |tq.[y],
               |tq.[e],
-              |@currentVersion AS 'ChangeTrackingVersion'
+              |CAST(0 as bigint) AS 'ChangeTrackingVersion'
               |FROM [arcane].[dbo].[field_selection_rule] tq""".stripMargin)
         summaries <- streamingSource.getFilteredSummaries
         query     <- QueryProvider.getBackfillQuery("arcane", "dbo", "field_selection_rule", summaries)
@@ -338,16 +348,10 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
           )
         schema    <- streamingSource.getSchema
         summaries <- streamingSource.getFilteredSummaries
-        // CHANGE_TRACKING_CURRENT_VERSION() is a database-wide counter in MSSQL. When suites run concurrently,
-        // other tests may commit transactions and advance the version. Bounding with samples taken before and
-        // after createShardStream avoids flakiness while strictly validating that ARCANE_VERSION captures the version
-        // active when the shard stream was created.
-        versionBeforeStream <- streamingSource.getCurrentVersion.map(_.version.toLong)
         rows <- ZStream
           .fromZIO(streamingSource.createShardStream(testTableName, summaries))
           .flatMap(_._1)
           .runCollect
-        versionAfterStream <- streamingSource.getCurrentVersion.map(_.version.toLong)
         mergeKey         = rows.head.find(_.name == MergeKeyField.name).map(_.value)
         arcaneVersion    = rows.head.find(_.name == VersionField.name).map(_.value)
         expectedMergeKey = HashUtils.murmur3(s"$primaryKeyValue1#$primaryKeyValue2")
@@ -359,10 +363,7 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
         schema.exists(_.name == VersionField.name),
         !schema.exists(_.name == "ChangeTrackingVersion"),
         mergeKey.contains(expectedMergeKey),
-        arcaneVersion.exists {
-          case v: Long => v >= versionBeforeStream && v <= versionAfterStream
-          case _       => false
-        },
+        arcaneVersion.contains(0L),
         !rows.head.exists(_.name == "ChangeTrackingVersion")
       )
     },
@@ -843,7 +844,7 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
           connection =>
             ZIO.attemptBlocking {
               val st = connection.createStatement()
-              st.execute(s"use arcane; update dbo.$testTableName set a = 99 where x = 1")
+              st.execute(s"use arcane; update dbo.$testTableName set y = 99 where x = 1")
               st.close()
             }
         }
@@ -855,5 +856,125 @@ object MsSqlStreamingSourceTests extends ZIOSpecDefault:
         changes.nonEmpty,
         rowArcaneVersion.exists(_ > snapshotWatermark.version.toLong)
       )
+    },
+    test("updates occurring during backfill merge successfully into target table") {
+      val testTableName  = s"bf_upd_${UUID.randomUUID().toString.replace("-", "").take(8)}"
+      val targetFullName = s"iceberg.test.$testTableName"
+      val sinkSettings   = TestDynamicSinkSettings(targetFullName)
+      val icebergUtil    = IcebergUtil(sinkSettings.icebergCatalog)
+      val mergeClient = new JdbcMergeServiceClient(
+        TestJdbcMergeServiceClientSettings,
+        "iceberg",
+        "test",
+        DeclaredMetrics(),
+        false
+      )
+
+      for
+        _ <- ZIO.acquireReleaseWith(getConnection)(connection => ZIO.attemptBlocking(connection.close()).orDie) {
+          connection =>
+            ZIO.attemptBlocking {
+              createTable(testTableName, connection, fieldString, pkString)
+              val st = connection.createStatement()
+              st.execute(
+                s"use arcane; insert into dbo.$testTableName values (1, 10, null, CAST(123 AS VARBINARY(MAX)), '2023-10-01 12:34:56', 0, 0)"
+              )
+              st.close()
+            }
+        }
+        streamingSource <-
+          MsSqlStreamingSource.fromSettings(
+            new MsSqlServerDatabaseSourceSettings {
+              override val connectionUrl: String                          = MsSqlTestServices.connectionUrl
+              override val schemaName: String                             = "dbo"
+              override val tableName: String                              = testTableName
+              override val fetchSize: Option[Int]                         = None
+              override val extraConnectionParameters: Map[String, String] = Map.empty
+              override val shardSizeMegabytes: Option[Int]                = None
+              override val backfillShardSchemaName: String                = "dbo"
+            },
+            nameGenerator,
+            Seq.empty
+          )
+        sourceSchema <- streamingSource.getSchema
+        summaries    <- streamingSource.getFilteredSummaries
+
+        // 1. Snapshot watermark at backfill start
+        snapshotWatermark <- streamingSource.getCurrentVersion
+
+        // 2. An update occurs concurrently in SQL Server while backfill is running
+        _ <- ZIO.acquireReleaseWith(getConnection)(connection => ZIO.attemptBlocking(connection.close()).orDie) {
+          connection =>
+            ZIO.attemptBlocking {
+              val st = connection.createStatement()
+              st.execute(s"use arcane; update dbo.$testTableName set y = 99 where x = 1")
+              st.close()
+            }
+        }
+        afterUpdateWatermark <- streamingSource.getCurrentVersion
+
+        // 3. Shard stream executes (after the update committed) to read initial data for backfill
+        backfillRows <- ZStream
+          .fromZIO(streamingSource.createShardStream(testTableName, summaries))
+          .flatMap(_._1)
+          .runCollect
+        backfillRowVersion = backfillRows.head
+          .find(_.name == VersionField.name)
+          .flatMap(c => Option(c.value))
+          .map(_.toString.toLong)
+
+        // 4. Backfill writes initial data into Iceberg target table
+        targetEntityManager <- icebergUtil.getSinkEntityManager
+        result <- ZIO.acquireReleaseWith(
+          targetEntityManager.createTable(models.ddl.CreateTableRequest(testTableName, sourceSchema, true))
+        )(_ => targetEntityManager.delete(testTableName).orDie) { _ =>
+          for
+            factory <- IcebergCatalogFactory.live(IcebergCatalogInfo.defaultIcebergStagingSettings)
+            stagingEntityManager = IcebergStagingEntityManager(
+              IcebergCatalogInfo.defaultIcebergStagingSettings,
+              factory
+            )
+            writer = IcebergS3CatalogWriter(stagingEntityManager, TestStagingSettings())
+            _ <- writer.append(backfillRows, testTableName, sourceSchema, Seq.empty)
+
+            // 5. Stream resumes and extracts the change from snapshotWatermark
+            changes <- streamingSource.getChanges(snapshotWatermark, afterUpdateWatermark).flatMap(_._1).runCollect
+            streamedRowVersion = changes
+              .find(r => r.find(_.name == "x").exists(_.value == 1))
+              .flatMap(_.find(_.name == VersionField.name))
+              .map(_.value.toString)
+
+            // 6. Stage and merge the change batch into the target table
+            stagingTableName = s"staged_${UUID.randomUUID().toString.replace("-", "").take(8)}"
+            _ <- writer.write(changes, stagingTableName, sourceSchema, Seq.empty)
+            batch = new SqlServerChangeTrackingMergeBatch(
+              s"iceberg.test.$stagingTableName",
+              sourceSchema,
+              targetFullName,
+              EmptyTablePropertiesSettings
+            )
+            _ <- mergeClient.applyBatch(batch)
+
+            // 7. Verify the update was merged into the target table with the new version
+            trinoCon <- ZIO.acquireRelease(TestTrinoConnection.newTrinoConnection)(c =>
+              ZIO.attemptBlocking(c.close()).orDie
+            )
+            (valAfter, verAfter) <- ZIO.scoped {
+              ZIO
+                .fromAutoCloseable(
+                  ZIO.attempt(trinoCon.prepareStatement(s"select y, arcane_version from $targetFullName where x = 1"))
+                )
+                .map { st =>
+                  val rs = st.executeQuery()
+                  if rs.next() then (rs.getString(1), rs.getString(2)) else ("", "")
+                }
+            }
+          yield assertTrue(
+            valAfter == "99",
+            verAfter == afterUpdateWatermark.version,
+            streamedRowVersion.contains(afterUpdateWatermark.version)
+          )
+        }
+      yield result
     }
   ) @@ timeout(zio.Duration.fromSeconds(30)) @@ TestAspect.withLiveClock
