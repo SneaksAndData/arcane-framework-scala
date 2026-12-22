@@ -2,18 +2,19 @@ package com.sneaksanddata.arcane.framework
 package services.bootstrap
 
 import exceptions.FatalStreamFailException
-import logging.ZIOLogAnnotations.zlog
+import logging.ZIOLogAnnotations.{zlog, zlogWarning}
 import migrations.base.CurrentMigration
 import models.MetadataKeys
 import models.app.{PluginStreamContext, StreamDocumentation}
 import models.ddl.CreateTableRequest
 import models.settings.backfill.BackfillBehavior.Overwrite
 import models.settings.sink.SinkSettings
-import models.settings.staging.StagingSettings
+import models.settings.staging.{CustomQueryGenerator, DefaultQueryGenerator, StagingSettings}
 import services.base.StreamingSource
 import services.bootstrap.base.StreamBootstrapper
 import services.iceberg.base.{SinkEntityManager, SinkPropertyManager, StagingEntityManager}
 import services.iceberg.{given_Conversion_ArcaneSchema_Schema, given_Conversion_Schema_ArcaneSchema}
+import services.merging.query.{MergeQueryTemplateValidator, MergeQueryValidationResult}
 import services.migration.MigrationService
 import services.naming.NameGenerator
 
@@ -110,6 +111,16 @@ class DefaultStreamBootstrapper(
           )
         )
       yield ()
+
+  override def validateQueryGeneratorTemplate: Task[Unit] =
+    stagingSettings.queryGenerator.map(_.resolve).getOrElse(DefaultQueryGenerator) match
+      case DefaultQueryGenerator => ZIO.unit
+      case CustomQueryGenerator(template) =>
+        MergeQueryTemplateValidator.validate(template) match
+          case MergeQueryValidationResult.Valid => zlog("Custom merge-query template passed validation")
+          case MergeQueryValidationResult.Invalid(reason) =>
+            zlogWarning("Custom merge-query template failed validation: %s", reason) *>
+              ZIO.fail(FatalStreamFailException(s"Invalid staging.queryGenerator.custom.template: $reason"))
 
 object DefaultStreamBootstrapper:
   val layer = ZLayer {

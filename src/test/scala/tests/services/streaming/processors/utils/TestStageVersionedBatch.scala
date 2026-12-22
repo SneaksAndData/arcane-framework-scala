@@ -16,6 +16,8 @@ class TestStageVersionedBatch(
 ) extends StagedVersionedBatch
     with MergeableBatch:
 
+  override type Query = MergeQuery
+
   override val name: String            = batchName
   override val schema: ArcaneSchema    = batchSchema
   override val targetTableName: String = targetName

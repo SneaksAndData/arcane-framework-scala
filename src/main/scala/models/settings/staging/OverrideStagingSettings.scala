@@ -17,9 +17,14 @@ trait OverrideStagingSettings:
     */
   val icebergCatalog: Option[DefaultOverrideIcebergCatalogSettings]
 
+  /** Optional override for the merge-query generator selection.
+    */
+  val queryGenerator: Option[QueryGeneratorSetting]
+
 /** Default implementation for `OverrideStagingSettings` using optional values.
   */
 case class DefaultOverrideStagingSettings(
     override val table: Option[DefaultOverrideStagingTableSettings] = None,
-    override val icebergCatalog: Option[DefaultOverrideIcebergCatalogSettings] = None
+    override val icebergCatalog: Option[DefaultOverrideIcebergCatalogSettings] = None,
+    override val queryGenerator: Option[QueryGeneratorSetting] = None
 ) extends OverrideStagingSettings derives ReadWriter

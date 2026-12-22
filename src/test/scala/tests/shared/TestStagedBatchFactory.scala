@@ -11,6 +11,7 @@ import zio.{Task, ZIO}
 class TestMergeBatch(stagedTableName: String, tableName: String, batchSchema: ArcaneSchema)
     extends StagedVersionedBatch
     with MergeableBatch:
+  override type Query = MergeQuery
   override val name: String                            = stagedTableName
   override val schema: ArcaneSchema                    = batchSchema
   override val targetTableName: String                 = tableName
@@ -20,6 +21,7 @@ class TestMergeBatch(stagedTableName: String, tableName: String, batchSchema: Ar
   override def reduceExpr: String = ""
 
 class TestWatermarkBatch(tableName: String, watermark: String) extends StagedVersionedBatch with MergeableBatch:
+  override type Query = MergeQuery
   override val name: String            = "watermark"
   override val schema: ArcaneSchema    = ArcaneSchema.empty()
   override val targetTableName: String = tableName

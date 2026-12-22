@@ -34,3 +34,10 @@ trait StreamBootstrapper:
     * @return
     */
   def checkMigrations: Task[Unit]
+
+  /** Validates the custom merge-query template configured via `staging.queryGenerator.custom`, if any, fails fast
+    * (before streaming starts) if it is not a syntactically valid, sanitized `MERGE` statement. A no-op when the
+    * resolved query generator is the default one.
+    * @return
+    */
+  def validateQueryGeneratorTemplate: Task[Unit]

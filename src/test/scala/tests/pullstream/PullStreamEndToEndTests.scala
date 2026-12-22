@@ -5,6 +5,7 @@ import models.ddl.CreateTableRequest as IcebergCreateTableRequest
 import models.schemas.ArcaneType
 import models.schemas.ArcaneType.StringType
 import models.schemas.{ArcaneSchema, DataRow, Field, IndexedField, IndexedMergeKeyField, MergeKeyField, VersionField}
+import models.settings.staging.DefaultQueryGenerator
 import services.iceberg.base.SinkPropertyManager
 import services.iceberg.given_Conversion_ArcaneSchema_Schema
 import services.iceberg.{IcebergCatalogFactory, IcebergS3CatalogWriter, IcebergStagingEntityManager}
@@ -103,7 +104,7 @@ object PullStreamEndToEndTests extends ZIOSpecDefault:
         targetTableFullName = targetTableFullName,
         icebergCatalogSettings = defaultIcebergStagingSettings,
         catalogWriter = writer,
-        batchFactory = PullStreamStagedBatchFactory(),
+        batchFactory = PullStreamStagedBatchFactory(DefaultQueryGenerator),
         declaredMetrics = DeclaredMetrics(),
         nameGenerator = nameGenerator
       ),

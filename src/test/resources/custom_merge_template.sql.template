@@ -1,0 +1,28 @@
+merge into {{sink}} as {{sink_alias}}
+using (
+    select
+        *
+        , 'insert' as type
+    from {{batch}}
+
+    union all
+
+    select
+        {{sink}}.*
+        , 'delete' as type
+    from {{sink}}
+    inner join (select distinct location, product, segment from {{batch}}) as keys
+        on {{sink}}.location = keys.location
+        and {{sink}}.product = keys.product
+        and {{sink}}.segment = keys.segment
+) as src
+on {{sink_alias}}.location = src.location
+    and {{sink_alias}}.product = src.product
+    and {{sink_alias}}.segment = src.segment
+    and src.available_from = {{sink_alias}}.available_from
+    and src.type='delete'
+
+when matched then delete
+when not matched and src.type='insert'
+    then insert ({{sink_fields}})
+        values ({{"src.$sink_field" for sink_field in sink_fields}})

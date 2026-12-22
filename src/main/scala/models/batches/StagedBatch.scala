@@ -45,9 +45,13 @@ trait StagedBatch:
   def isEmpty: Boolean = name.isBlank
 
 /** StagedBatch that updates data in the table
+  *
+  * `Query` is left abstract (bound to `StreamingBatchQuery`, same as the base `StagedBatch` trait) rather than pinned
+  * to `MergeQuery`, so that both the built-in `MergeQuery`-based batches and the custom-template `RenderedQuery`-based
+  * batches can extend this trait. Concrete batch classes are expected to pin `Query` explicitly.
   */
 trait StagedVersionedBatch extends StagedBatch:
-  override type Query = MergeQuery
+  override type Query <: StreamingBatchQuery
 
 /** Streaming batch that contains watermark only
   */

@@ -38,6 +38,7 @@ class GenericStreamRunnerService(
         (for
           version <- MetadataUtils.getFrameworkVersion
           _       <- zlog("Starting the stream runner using framework version %s", version)
+          _       <- bootstrapper.validateQueryGeneratorTemplate
           _       <- bootstrapper.cleanupStagingTables
           _       <- bootstrapper.cleanupOutdatedBackfill
 

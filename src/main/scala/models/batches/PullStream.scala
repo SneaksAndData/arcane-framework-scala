@@ -3,15 +3,11 @@ package models.batches
 
 import models.schemas.{ArcaneSchema, MergeKeyField, VersionField}
 import models.settings.{EmptyTablePropertiesSettings, TablePropertiesSettings}
-import models.queries.{MergeQuery, MergeQueryCommons, OnSegment, WhenMatchedUpdate, WhenNotMatchedInsert}
+import models.queries.{MergeQuery, MergeQueryCommons, WhenMatchedUpdate, WhenNotMatchedInsert}
+import services.merging.query.DefaultMergeQueryGenerator
 
 object PullStreamChangeTrackingMergeQuery:
-  def empty: MergeQuery =
-    MergeQuery("", "")
-      ++ OnSegment(Map.empty, "", Seq.empty)
-      ++ WhenNotMatchedInsert(Seq.empty)
-
-  private def matchedUpdate(cols: Seq[String]): WhenMatchedUpdate =
+  private def updateSegment(cols: Seq[String]): WhenMatchedUpdate =
     new WhenMatchedUpdate {
       override val segmentCondition: Option[String] = Some(
         s"${MergeQueryCommons.SOURCE_ALIAS}.${VersionField.name} > ${MergeQueryCommons.TARGET_ALIAS}.${VersionField.name}"
@@ -19,23 +15,28 @@ object PullStreamChangeTrackingMergeQuery:
       override val columns: Seq[String] = cols
     }
 
-  private def notMatchedInsert(cols: Seq[String]): WhenNotMatchedInsert =
+  private def insertSegment(cols: Seq[String]): WhenNotMatchedInsert =
     new WhenNotMatchedInsert {
       override val columns: Seq[String]             = cols
       override val segmentCondition: Option[String] = None
     }
+
+  private val generator = DefaultMergeQueryGenerator(
+    mergeKeyField = MergeKeyField.name,
+    deleteSegment = None,
+    updateSegment = updateSegment,
+    insertSegment = insertSegment,
+    isMergeKeyColumn = _.equalsIgnoreCase(MergeKeyField.name)
+  )
+
+  def empty: MergeQuery = generator.empty
 
   def apply(
       targetName: String,
       sourceQuery: String,
       partitionFields: Seq[String],
       columns: Seq[String]
-  ): MergeQuery = {
-    MergeQuery(targetName, sourceQuery)
-      ++ OnSegment(Map.empty, MergeKeyField.name, partitionFields.filterNot(_.equalsIgnoreCase(MergeKeyField.name)))
-      ++ matchedUpdate(columns.filterNot(_.equalsIgnoreCase(MergeKeyField.name)))
-      ++ NotMatchedInsert(columns)
-  }
+  ): MergeQuery = generator(targetName, sourceQuery, partitionFields, columns)
 
 class PullStreamChangeTrackingMergeBatch(
     batchName: String,
@@ -44,6 +45,8 @@ class PullStreamChangeTrackingMergeBatch(
     tablePropertiesSettings: TablePropertiesSettings
 ) extends StagedVersionedBatch
     with MergeableBatch:
+
+  override type Query = MergeQuery
 
   override val name: String            = batchName
   override val schema: ArcaneSchema    = batchSchema
@@ -88,6 +91,8 @@ class PullStreamChangeTrackingWatermarkOnlyBatch(
     targetName: String,
     watermarkValue: String
 ) extends WatermarkOnlyBatch:
+
+  override type Query = MergeQuery
 
   override val name: String            = "watermark"
   override val schema: ArcaneSchema    = ArcaneSchema.empty()

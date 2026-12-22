@@ -40,6 +40,7 @@ final class TestStreamDataProvider(data: Seq[DataRow], schema: ArcaneSchema) ext
 final class StreamTestBatch(stagedTableName: String, tableName: String, batchSchema: ArcaneSchema)
     extends StagedVersionedBatch
     with MergeableBatch:
+  override type Query = MergeQuery
   override val name: String                            = stagedTableName
   override val schema: ArcaneSchema                    = batchSchema
   override val targetTableName: String                 = tableName
@@ -58,6 +59,7 @@ final class StreamTestBatch(stagedTableName: String, tableName: String, batchSch
   override def reduceExpr: String = ""
 
 final class StreamWatermarkOnlyTestBatch(tableName: String, watermark: String) extends WatermarkOnlyBatch:
+  override type Query = MergeQuery
   override val name: String            = "watermark"
   override val schema: ArcaneSchema    = ArcaneSchema.empty()
   override val targetTableName: String = tableName

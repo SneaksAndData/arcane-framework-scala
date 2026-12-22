@@ -4,7 +4,6 @@ package models.batches
 import models.queries.{
   MergeQuery,
   MergeQueryCommons,
-  OnSegment,
   OverwriteQuery,
   OverwriteReplaceQuery,
   WhenMatchedDelete,
@@ -13,36 +12,38 @@ import models.queries.{
 }
 import models.schemas.{ArcaneSchema, VersionField}
 import models.settings.{EmptyTablePropertiesSettings, TablePropertiesSettings}
+import services.merging.query.DefaultMergeQueryGenerator
 
-object MatchedAppendOnlyDelete:
-  def apply(): WhenMatchedDelete = new WhenMatchedDelete {
+object SynapseLinkMergeQuery:
+  private def deleteSegment: WhenMatchedDelete = new WhenMatchedDelete {
     override val segmentCondition: Option[String] = Some(
       s"coalesce(${MergeQueryCommons.SOURCE_ALIAS}.IsDelete, false) = true"
     )
   }
 
-object MatchedAppendOnlyUpdate {
-  def apply(cols: Seq[String]): WhenMatchedUpdate = new WhenMatchedUpdate {
+  private def updateSegment(cols: Seq[String]): WhenMatchedUpdate = new WhenMatchedUpdate {
     override val segmentCondition: Option[String] = Some(
       s"coalesce(${MergeQueryCommons.SOURCE_ALIAS}.IsDelete, false) = false AND ${MergeQueryCommons.SOURCE_ALIAS}.${VersionField.name} > ${MergeQueryCommons.TARGET_ALIAS}.${VersionField.name}"
     )
     override val columns: Seq[String] = cols
   }
-}
 
-object NotMatchedAppendOnlyInsert {
-  def apply(cols: Seq[String]): WhenNotMatchedInsert = new WhenNotMatchedInsert {
+  private def insertSegment(cols: Seq[String]): WhenNotMatchedInsert = new WhenNotMatchedInsert {
     override val columns: Seq[String] = cols
     override val segmentCondition: Option[String] = Some(
       s"coalesce(${MergeQueryCommons.SOURCE_ALIAS}.IsDelete, false) = false"
     )
   }
-}
 
-object SynapseLinkMergeQuery:
-  def empty: MergeQuery = MergeQuery("", "")
-    ++ OnSegment(Map(), "", Seq.empty)
-    ++ NotMatchedAppendOnlyInsert(Seq.empty)
+  private def generator(mergeKey: String): DefaultMergeQueryGenerator = DefaultMergeQueryGenerator(
+    mergeKeyField = mergeKey,
+    deleteSegment = Some(deleteSegment),
+    updateSegment = updateSegment,
+    insertSegment = insertSegment,
+    isMergeKeyColumn = _ == mergeKey
+  )
+
+  def empty: MergeQuery = generator("").empty
 
   def apply(
       targetName: String,
@@ -50,12 +51,7 @@ object SynapseLinkMergeQuery:
       partitionFields: Seq[String],
       mergeKey: String,
       columns: Seq[String]
-  ): MergeQuery =
-    MergeQuery(targetName, sourceQuery)
-      ++ OnSegment(Map(), mergeKey, partitionFields.filterNot(c => c == mergeKey))
-      ++ MatchedAppendOnlyDelete()
-      ++ MatchedAppendOnlyUpdate(columns.filterNot(c => c == mergeKey))
-      ++ NotMatchedAppendOnlyInsert(columns)
+  ): MergeQuery = generator(mergeKey)(targetName, sourceQuery, partitionFields, columns)
 
 object SynapseLinkBackfillQuery:
   def apply(targetName: String, sourceQuery: String, tablePropertiesSettings: TablePropertiesSettings): OverwriteQuery =
@@ -69,6 +65,8 @@ class SynapseLinkMergeBatch(
     mergeKey: String
 ) extends StagedVersionedBatch
     with MergeableBatch:
+  override type Query = MergeQuery
+
   override val name: String            = batchName
   override val schema: ArcaneSchema    = batchSchema
   override val targetTableName: String = targetName
@@ -98,6 +96,8 @@ class SynapseLinkWatermarkOnlyBatch(
     watermarkValue: String,
     targetName: String
 ) extends WatermarkOnlyBatch:
+  override type Query = MergeQuery
+
   override val name: String            = "watermark"
   override val schema: ArcaneSchema    = ArcaneSchema.empty()
   override val targetTableName: String = targetName

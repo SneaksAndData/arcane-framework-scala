@@ -4,7 +4,6 @@ package models.batches
 import models.queries.{
   MergeQuery,
   MergeQueryCommons,
-  OnSegment,
   OverwriteQuery,
   OverwriteReplaceQuery,
   WhenMatchedDelete,
@@ -13,48 +12,45 @@ import models.queries.{
 }
 import models.schemas.{ArcaneSchema, MergeKeyField, VersionField}
 import models.settings.{EmptyTablePropertiesSettings, TablePropertiesSettings}
+import services.merging.query.DefaultMergeQueryGenerator
 
-object WhenMatchedDelete:
-  def apply(): WhenMatchedDelete = new WhenMatchedDelete {
+object SqlServerChangeTrackingMergeQuery:
+  private def deleteSegment: WhenMatchedDelete = new WhenMatchedDelete {
     override val segmentCondition: Option[String] = Some(
       s"${MergeQueryCommons.SOURCE_ALIAS}.SYS_CHANGE_OPERATION = 'D'"
     )
   }
 
-object WhenMatchedUpdate {
-  def apply(cols: Seq[String]): WhenMatchedUpdate = new WhenMatchedUpdate {
+  private def updateSegment(cols: Seq[String]): WhenMatchedUpdate = new WhenMatchedUpdate {
     override val segmentCondition: Option[String] = Some(
       s"${MergeQueryCommons.SOURCE_ALIAS}.SYS_CHANGE_OPERATION != 'D' AND ${MergeQueryCommons.SOURCE_ALIAS}.${VersionField.name} > ${MergeQueryCommons.TARGET_ALIAS}.${VersionField.name}"
     )
     override val columns: Seq[String] = cols
   }
-}
 
-object WhenNotMatchedInsert {
-  def apply(cols: Seq[String]): WhenNotMatchedInsert = new WhenNotMatchedInsert {
+  private def insertSegment(cols: Seq[String]): WhenNotMatchedInsert = new WhenNotMatchedInsert {
     override val columns: Seq[String] = cols
     override val segmentCondition: Option[String] = Some(
       s"${MergeQueryCommons.SOURCE_ALIAS}.SYS_CHANGE_OPERATION != 'D'"
     )
   }
-}
 
-object SqlServerChangeTrackingMergeQuery:
-  def empty: MergeQuery = MergeQuery("", "")
-    ++ OnSegment(Map(), "", Seq.empty)
-    ++ WhenNotMatchedInsert(Seq.empty)
+  private val generator = DefaultMergeQueryGenerator(
+    mergeKeyField = MergeKeyField.name,
+    deleteSegment = Some(deleteSegment),
+    updateSegment = updateSegment,
+    insertSegment = insertSegment,
+    isMergeKeyColumn = _.equalsIgnoreCase(MergeKeyField.name)
+  )
+
+  def empty: MergeQuery = generator.empty
 
   def apply(
       targetName: String,
       sourceQuery: String,
       partitionFields: Seq[String],
       columns: Seq[String]
-  ): MergeQuery =
-    MergeQuery(targetName, sourceQuery)
-      ++ OnSegment(Map(), MergeKeyField.name, partitionFields.filterNot(_.equalsIgnoreCase(MergeKeyField.name)))
-      ++ WhenMatchedDelete()
-      ++ WhenMatchedUpdate(columns.filterNot(_.equalsIgnoreCase(MergeKeyField.name)))
-      ++ WhenNotMatchedInsert(columns)
+  ): MergeQuery = generator(targetName, sourceQuery, partitionFields, columns)
 
 object SqlServerChangeTrackingBackfillQuery:
   def apply(targetName: String, sourceQuery: String, tablePropertiesSettings: TablePropertiesSettings): OverwriteQuery =
@@ -67,6 +63,8 @@ class SqlServerChangeTrackingMergeBatch(
     tablePropertiesSettings: TablePropertiesSettings
 ) extends StagedVersionedBatch
     with MergeableBatch:
+
+  override type Query = MergeQuery
 
   override val name: String            = batchName
   override val schema: ArcaneSchema    = batchSchema
@@ -107,6 +105,8 @@ class SqlServerChangeTrackingWatermarkOnlyBatch(
     targetName: String,
     watermarkValue: String
 ) extends WatermarkOnlyBatch:
+
+  override type Query = MergeQuery
 
   override val name: String            = "watermark"
   override val schema: ArcaneSchema    = ArcaneSchema.empty()

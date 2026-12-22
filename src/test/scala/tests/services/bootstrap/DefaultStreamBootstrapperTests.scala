@@ -6,6 +6,7 @@ import models.app.{PluginStreamContext, StreamDocumentation}
 import models.ddl.CreateTableRequest
 import models.schemas.{ArcaneSchema, MergeKeyField, given_CanAdd_ArcaneSchema}
 import models.settings.sink.SinkSettings
+import models.settings.staging.{CustomQueryGeneratorSettings, QueryGeneratorSetting, StagingSettings}
 import services.base.StreamingSource
 import services.bootstrap.DefaultStreamBootstrapper
 import services.iceberg.base.SinkPropertyManager
@@ -14,7 +15,13 @@ import services.iceberg.{IcebergSinkEntityManager, IcebergSinkTablePropertyManag
 import services.migration.MigrationService
 import services.naming.DefaultNameGenerator
 import services.streaming.base.TimestampOnlyWatermark
-import tests.shared.{IcebergCatalogInfo, IcebergUtil, TestDynamicSinkSettings, TestPluginStreamContextImpl}
+import tests.shared.{
+  IcebergCatalogInfo,
+  IcebergUtil,
+  TestDynamicSinkSettings,
+  TestPluginStreamContextImpl,
+  TestStagingSettings
+}
 
 import zio.stream.ZStream
 import zio.test.*
@@ -45,7 +52,8 @@ object DefaultStreamBootstrapperTests extends ZIOSpecDefault:
       pluginRepoVal: String,
       isMigrating: Boolean = false,
       isCurrentMigration: Boolean = false,
-      source: StreamingSource = testSource
+      source: StreamingSource = testSource,
+      queryGeneratorOverride: Option[QueryGeneratorSetting] = None
   )(
       testLogic: (DefaultStreamBootstrapper, IcebergSinkEntityManager, IcebergSinkTablePropertyManager) => ZIO[
         R,
@@ -60,6 +68,8 @@ object DefaultStreamBootstrapperTests extends ZIOSpecDefault:
       sinkPropertyManager  <- icebergUtil.getSinkTablePropertyManager
       context = new TestPluginStreamContextImpl:
         override val sink: SinkSettings = new TestDynamicSinkSettings(s"iceberg.test.$tableName")
+        override val staging: StagingSettings = new TestStagingSettings:
+          override val queryGenerator: Option[QueryGeneratorSetting] = queryGeneratorOverride
       nameGenerator = DefaultNameGenerator(
         sinkSettings = context.sink,
         backfillId = "bf",
@@ -189,6 +199,40 @@ object DefaultStreamBootstrapperTests extends ZIOSpecDefault:
         (bootstrapper, _, _) =>
           for res <- bootstrapper.checkMigrations.exit
           yield assertTrue(res.isSuccess)
+      }
+    },
+    test("validateQueryGeneratorTemplate succeeds when no custom query generator is configured") {
+      val tableName = s"bootstrapper_qg_none_${UUID.randomUUID().toString.replace("-", "")}"
+      withProvisionedBootstrapper(tableName, "p", "r") { (bootstrapper, _, _) =>
+        for res <- bootstrapper.validateQueryGeneratorTemplate.exit
+        yield assertTrue(res.isSuccess)
+      }
+    },
+    test("validateQueryGeneratorTemplate succeeds with a valid custom merge-query template") {
+      val tableName = s"bootstrapper_qg_valid_${UUID.randomUUID().toString.replace("-", "")}"
+      val validTemplate =
+        "merge into {{sink}} as {{sink_alias}} using {{batch}} as src on 1 = 1 when matched then delete"
+      withProvisionedBootstrapper(
+        tableName,
+        "p",
+        "r",
+        queryGeneratorOverride = Some(QueryGeneratorSetting(custom = Some(CustomQueryGeneratorSettings(validTemplate))))
+      ) { (bootstrapper, _, _) =>
+        for res <- bootstrapper.validateQueryGeneratorTemplate.exit
+        yield assertTrue(res.isSuccess)
+      }
+    },
+    test("validateQueryGeneratorTemplate fails fast with an invalid custom merge-query template") {
+      val tableName = s"bootstrapper_qg_invalid_${UUID.randomUUID().toString.replace("-", "")}"
+      withProvisionedBootstrapper(
+        tableName,
+        "p",
+        "r",
+        queryGeneratorOverride =
+          Some(QueryGeneratorSetting(custom = Some(CustomQueryGeneratorSettings("drop table {{sink}}"))))
+      ) { (bootstrapper, _, _) =>
+        for res <- bootstrapper.validateQueryGeneratorTemplate.exit
+        yield assertTrue(res.isFailure)
       }
     }
   ) @@ timeout(zio.Duration.fromSeconds(30)) @@ TestAspect.withLiveClock
